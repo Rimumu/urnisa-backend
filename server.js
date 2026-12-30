@@ -30,9 +30,12 @@ require('dotenv').config();
 // 1. CONFIGURATION & MIDDLEWARE
 // ==========================================
 const PORT = process.env.PORT || 3001;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin';
-const RANKED_API_KEY = process.env.RANKED_API_KEY || 'urnisa-ranked-api-key-2024';
-const ADMIN_OVERRIDE_TOKEN = process.env.ADMIN_OVERRIDE_TOKEN || 'GreatRimu_Override_True';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (IS_PRODUCTION ? '' : 'admin');
+const TOKEN_SECRET = process.env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const RANKED_API_KEY = process.env.RANKED_API_KEY || (IS_PRODUCTION ? '' : 'urnisa-ranked-api-key-2024');
+const ADMIN_OVERRIDE_TOKEN = process.env.ADMIN_OVERRIDE_TOKEN || (IS_PRODUCTION ? '' : 'GreatRimu_Override_True');
 const MONGO_URI = process.env.MONGO_URI;
 
 // Cross-service Keep-Alive Config
@@ -76,24 +79,194 @@ const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET;
 
 const DEFAULT_SCHEDULE_URL = 'https://cdn.discordapp.com/attachments/1338254150479118347/1439859590152978443/3_am_17.png';
 
-const app = express();
-app.use(express.json({ limit: '50mb' }));
-app.use(cors({ origin: '*' }));
+const EXPLICIT_CORS_ORIGINS = new Set(
+    [
+        'https://urnisa.site',
+        'https://www.urnisa.site',
+        'https://admin.urnisa.site',
+        ...(process.env.CORS_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean)
+    ]
+);
 
-const CARDS_DIR = path.join(__dirname, 'public', 'cards');
+const isAllowedOrigin = (origin) => {
+    if (!origin) return true; // Allow non-browser / server-to-server / OBS direct requests without Origin
+    if (EXPLICIT_CORS_ORIGINS.has(origin)) return true;
+    try {
+        const parsed = new URL(origin);
+        const host = parsed.hostname.toLowerCase();
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && (host === 'localhost' || host === '127.0.0.1' || host === 'admin.localhost')) {
+            return true;
+        }
+        if (parsed.protocol === 'https:' && (host.endsWith('.run.app') || host.endsWith('.vercel.app'))) {
+            return true;
+        }
+    } catch {
+        return false;
+    }
+    return false;
+};
+
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '50mb' }));
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+});
+app.use(cors({
+    origin: (origin, callback) => {
+        if (isAllowedOrigin(origin)) {
+            return callback(null, true);
+        }
+        return callback(new Error('Origin not allowed by CORS policy'));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key']
+}));
+
+const CARDS_DIR = path.resolve(__dirname, 'public', 'cards');
 if (!fs.existsSync(CARDS_DIR)) {
     fs.mkdirSync(CARDS_DIR, { recursive: true });
 }
-app.use('/cards', express.static(CARDS_DIR));
+app.use('/cards', (req, res, next) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
+}, express.static(CARDS_DIR));
 
 console.log('--- URNISA HYBRID BACKEND STARTING ---');
 
 // ==========================================
-// 2. SHARED HELPERS & AUTH MIDDLEWARE
+// 2. SHARED HELPERS, RATE LIMITING & AUTH MIDDLEWARE
 // ==========================================
 const roundOneDecimal = (num) => Math.round(num * 10) / 10;
 
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const timingSafeEqualStr = (a, b) => {
+    if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+    const hashA = crypto.createHash('sha256').update(a).digest();
+    const hashB = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+};
+
+const issueAdminToken = () => {
+    const now = Date.now();
+    const payload = Buffer.from(JSON.stringify({
+        sub: 'admin',
+        iat: now,
+        exp: now + ADMIN_TOKEN_TTL_MS
+    })).toString('base64url');
+    const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+};
+
+const verifyAdminToken = (token) => {
+    if (typeof token !== 'string' || !token.includes('.')) return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payloadB64, sigB64] = parts;
+    if (!payloadB64 || !sigB64) return false;
+
+    const expectedSig = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadB64).digest('base64url');
+    if (!timingSafeEqualStr(sigB64, expectedSig)) return false;
+
+    try {
+        const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+        if (!payload || payload.sub !== 'admin' || typeof payload.exp !== 'number') return false;
+        return Date.now() < payload.exp;
+    } catch {
+        return false;
+    }
+};
+
+const createRateLimiter = ({ windowMs, max, keyPrefix, message }) => {
+    const buckets = new Map();
+    const timer = setInterval(() => {
+        const cutoff = Date.now() - windowMs;
+        for (const [key, timestamps] of buckets.entries()) {
+            const recent = timestamps.filter((t) => t > cutoff);
+            if (recent.length === 0) buckets.delete(key);
+            else buckets.set(key, recent);
+        }
+    }, Math.max(windowMs, 60000));
+    if (typeof timer.unref === 'function') timer.unref();
+
+    return (req, res, next) => {
+        const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+        const key = `${keyPrefix}:${ip}`;
+        const now = Date.now();
+        const cutoff = now - windowMs;
+        const recent = (buckets.get(key) || []).filter((t) => t > cutoff);
+        if (recent.length >= max) {
+            return res.status(429).json({ error: message || 'Too many requests. Please try again shortly.' });
+        }
+        recent.push(now);
+        buckets.set(key, recent);
+        next();
+    };
+};
+
+const verifyRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'verify',
+    message: 'Too many login attempts. Please wait a few minutes and try again.'
+});
+
+const birthdaySubmitLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    keyPrefix: 'bday-submit',
+    message: 'You are submitting wishes too quickly. Please wait a few minutes.'
+});
+
+const uploadRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    keyPrefix: 'admin-upload',
+    message: 'Upload rate limit reached. Please wait a moment.'
+});
+
+const publicCardUploadLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    keyPrefix: 'public-card-upload',
+    message: 'Too many card uploads. Please wait a few minutes.'
+});
+
+const isSafeWebUrl = (rawUrl, { allowRelative = false } = {}) => {
+    if (typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    if (allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+        return true;
+    }
+    try {
+        const parsed = new URL(trimmed);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+};
+
+const sanitizeBasicHtml = (rawHtml) => {
+    if (typeof rawHtml !== 'string') return '';
+    let clean = rawHtml
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<\s*(script|iframe|object|embed|svg|math|style|link|meta|base|form|input|button|textarea|select)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+        .replace(/<\s*(script|iframe|object|embed|svg|math|style|link|meta|base|form|input|button|textarea|select)\b[^>]*\/?>/gi, '');
+
+    const ALLOWED_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 'br', 'p', 'ul', 'ol', 'li', 'div', 'span']);
+    clean = clean.replace(/<\/?([a-zA-Z0-9-]+)([^>]*)>/g, (match, tagName) => {
+        const lowerTag = String(tagName).toLowerCase();
+        if (!ALLOWED_TAGS.has(lowerTag)) return '';
+        if (match.startsWith('</')) return `</${lowerTag}>`;
+        return lowerTag === 'br' ? '<br />' : `<${lowerTag}>`;
+    });
+    return clean;
+};
 
 const isSafeHttpUrl = (rawUrl) => {
     try {
@@ -129,15 +302,17 @@ const isSafeHttpUrl = (rawUrl) => {
 };
 
 const auth = (req, res, next) => {
-    if (req.headers.authorization !== ADMIN_PASSWORD) {
+    const rawHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const bearerMatch = rawHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !verifyAdminToken(bearerMatch[1].trim())) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
     next();
 };
 
 const rankedAuth = (req, res, next) => {
-    const provided = req.headers['x-api-key'] || req.body?.apiKey || req.query?.apiKey;
-    if (provided !== RANKED_API_KEY) {
+    const provided = String(req.headers['x-api-key'] || req.body?.apiKey || req.query?.apiKey || '');
+    if (!RANKED_API_KEY || !timingSafeEqualStr(provided, RANKED_API_KEY)) {
         return res.status(401).json({ error: 'Unauthorized: Invalid API Key' });
     }
     next();
@@ -2203,11 +2378,23 @@ app.get('/health', (req, res) => {
     });
 });
 
-app.post('/api/verify', (req, res) => {
-    res.json(req.body.password === ADMIN_PASSWORD ? { success: true } : { error: 'Invalid' });
+app.post('/api/verify', verifyRateLimiter, (req, res) => {
+    if (!ADMIN_PASSWORD) {
+        return res.status(503).json({ error: 'Admin password is not configured on the server' });
+    }
+    const candidate = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!timingSafeEqualStr(candidate, ADMIN_PASSWORD)) {
+        return res.status(401).json({ error: 'Invalid' });
+    }
+    const token = issueAdminToken();
+    return res.json({
+        success: true,
+        token,
+        expiresAt: new Date(Date.now() + ADMIN_TOKEN_TTL_MS).toISOString()
+    });
 });
 
-app.get('/api/debug/se-latest', async (req, res) => {
+app.get('/api/debug/se-latest', auth, async (req, res) => {
     if (!SE_JWT || !ENV_CHANNEL_ID) return res.json({ error: 'Missing Config' });
     let targetId = ENV_CHANNEL_ID;
     try {
@@ -2462,13 +2649,25 @@ app.post('/api/nisathon/toggle-listener', auth, async (req, res) => {
 
 app.post('/api/nisathon/settings', auth, async (req, res) => {
     try {
-        const { subsRate, bitsRate, donationRate, timePerNb, eventListenerActive } = req.body;
+        const { subsRate, bitsRate, donationRate, timePerNb, eventListenerActive } = req.body || {};
         const updateData = {};
-        if (subsRate !== undefined) updateData.subsRate = subsRate;
-        if (bitsRate !== undefined) updateData.bitsRate = bitsRate;
-        if (donationRate !== undefined) updateData.donationRate = donationRate;
-        if (timePerNb !== undefined) updateData.timePerNb = timePerNb;
-        if (eventListenerActive !== undefined) updateData.eventListenerActive = eventListenerActive;
+        if (subsRate !== undefined) {
+            const parsed = Number(subsRate);
+            if (Number.isFinite(parsed) && parsed > 0) updateData.subsRate = parsed;
+        }
+        if (bitsRate !== undefined) {
+            const parsed = Number(bitsRate);
+            if (Number.isFinite(parsed) && parsed > 0) updateData.bitsRate = parsed;
+        }
+        if (donationRate !== undefined) {
+            const parsed = Number(donationRate);
+            if (Number.isFinite(parsed) && parsed > 0) updateData.donationRate = parsed;
+        }
+        if (timePerNb !== undefined) {
+            const parsed = Number(timePerNb);
+            if (Number.isFinite(parsed) && parsed > 0) updateData.timePerNb = parsed;
+        }
+        if (eventListenerActive !== undefined) updateData.eventListenerActive = Boolean(eventListenerActive);
 
         const updated = await NisathonStats.findOneAndUpdate(
             { key: 'main' },
@@ -3384,48 +3583,270 @@ app.post('/api/wheel', auth, async (req, res) => {
 });
 
 app.get('/api/profile', async (req, res) => {
-    const [a, c, w] = await Promise.all([
+    const [a, c, w, av] = await Promise.all([
         Setting.findOne({ key: 'profile_about' }),
         Setting.findOne({ key: 'profile_credits' }),
-        Setting.findOne({ key: 'profile_artworks' })
+        Setting.findOne({ key: 'profile_artworks' }),
+        Setting.findOne({ key: 'profile_avatar' })
     ]);
-    res.json({ about: a?.value || [], credits: c?.value || [], artworks: w?.value || [] });
+    res.json({
+        about: a?.value || [],
+        credits: c?.value || [],
+        artworks: w?.value || [],
+        ...(typeof av?.value === 'string' && av.value ? { avatar: av.value } : {})
+    });
 });
 app.post('/api/profile', auth, async (req, res) => {
-    await Setting.findOneAndUpdate({ key: `profile_${req.body.type}` }, { value: req.body.data }, { upsert: true });
+    const { type, data } = req.body || {};
+    if (!['about', 'credits', 'artworks', 'avatar'].includes(type)) {
+        return res.status(400).json({ error: 'Invalid profile section type' });
+    }
+
+    let sanitizedData = data;
+    if (type === 'about') {
+        if (!Array.isArray(data)) return res.status(400).json({ error: 'About data must be an array' });
+        sanitizedData = data
+            .filter((item) => item && typeof item === 'object')
+            .map((item, idx) => ({
+                id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : String(idx + 1),
+                title: typeof item.title === 'string' ? item.title.slice(0, 120) : '',
+                text: sanitizeBasicHtml(typeof item.text === 'string' ? item.text : '')
+            }));
+    } else if (type === 'credits') {
+        if (!Array.isArray(data)) return res.status(400).json({ error: 'Credits data must be an array' });
+        sanitizedData = data
+            .filter((item) => item && typeof item === 'object')
+            .map((item, idx) => ({
+                id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : String(idx + 1),
+                name: typeof item.name === 'string' ? item.name.slice(0, 100) : '',
+                role: typeof item.role === 'string' ? item.role.slice(0, 140) : '',
+                image: isSafeWebUrl(item.image, { allowRelative: true }) ? item.image.trim() : '',
+                color: typeof item.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item.color.trim()) ? item.color.trim() : '#e5383b',
+                initial: typeof item.initial === 'string' ? item.initial.slice(0, 4) : '',
+                link: isSafeWebUrl(item.link) ? item.link.trim() : ''
+            }));
+    } else if (type === 'artworks') {
+        if (!Array.isArray(data)) return res.status(400).json({ error: 'Artworks data must be an array' });
+        sanitizedData = data
+            .filter((item) => item && typeof item === 'object')
+            .map((item, idx) => ({
+                id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : String(idx + 1),
+                artistName: typeof item.artistName === 'string' ? item.artistName.slice(0, 120) : 'Artist',
+                artistLink: isSafeWebUrl(item.artistLink) ? item.artistLink.trim() : '',
+                images: Array.isArray(item.images)
+                    ? item.images.filter((img) => isSafeWebUrl(img, { allowRelative: true })).map((img) => img.trim())
+                    : []
+            }));
+    } else if (type === 'avatar') {
+        if (typeof data !== 'string') return res.status(400).json({ error: 'Avatar URL must be a string' });
+        const trimmed = data.trim();
+        if (trimmed && !isSafeWebUrl(trimmed, { allowRelative: true })) {
+            return res.status(400).json({ error: 'Invalid avatar URL protocol' });
+        }
+        sanitizedData = trimmed;
+    }
+
+    await Setting.findOneAndUpdate({ key: `profile_${type}` }, { value: sanitizedData }, { upsert: true });
     res.json({ success: true });
 });
 
+const scheduleTwitchCache = {
+    isLive: false,
+    checkedAt: 0,
+    title: '',
+    titleCheckedAt: 0
+};
+
+async function resolveBackendTwitchLive(overrideValue) {
+    if (overrideValue === 'live') return true;
+    if (overrideValue === 'offline') return false;
+
+    const now = Date.now();
+    if (now - scheduleTwitchCache.checkedAt < 5000) {
+        return scheduleTwitchCache.isLive;
+    }
+
+    try {
+        const res = await axios.get('https://decapi.me/twitch/uptime/urnisa_', { timeout: 4000 });
+        const text = typeof res.data === 'string' ? res.data.trim().toLowerCase() : '';
+        const live = Boolean(
+            text &&
+            !text.includes('offline') &&
+            !text.includes('404') &&
+            !text.includes('error') &&
+            !text.includes('not found')
+        );
+        scheduleTwitchCache.isLive = live;
+        scheduleTwitchCache.checkedAt = now;
+        return live;
+    } catch (e) {
+        return scheduleTwitchCache.isLive;
+    }
+}
+
+async function fetchBackendTwitchTitle(fallbackTitle = '') {
+    const now = Date.now();
+    if (scheduleTwitchCache.title && now - scheduleTwitchCache.titleCheckedAt < 15000) {
+        return scheduleTwitchCache.title;
+    }
+
+    try {
+        const res = await axios.get('https://decapi.me/twitch/title/urnisa_', { timeout: 4000 });
+        const raw = typeof res.data === 'string' ? res.data.trim() : '';
+        const lower = raw.toLowerCase();
+        if (
+            raw &&
+            !raw.startsWith('<') &&
+            !lower.includes('offline') &&
+            !lower.includes('404') &&
+            !lower.includes('error') &&
+            !lower.includes('not found')
+        ) {
+            scheduleTwitchCache.title = raw;
+            scheduleTwitchCache.titleCheckedAt = now;
+            return raw;
+        }
+    } catch (e) {
+        // Ignore fetch error and fall back
+    }
+
+    return scheduleTwitchCache.title || fallbackTitle || '';
+}
+
 app.get('/api/schedule', async (req, res) => {
-    const [urlDoc, configDoc] = await Promise.all([
+    const [urlDoc, configDoc, overrideDoc] = await Promise.all([
         Setting.findOne({ key: 'schedule_url' }),
-        Setting.findOne({ key: 'schedule_config' })
+        Setting.findOne({ key: 'schedule_config' }),
+        Setting.findOne({ key: 'stream_status_override' })
     ]);
-    const cfg = (configDoc && typeof configDoc.value === 'object' && configDoc.value) ? configDoc.value : {};
+    const cfg = (configDoc && typeof configDoc.value === 'object' && configDoc.value) ? { ...configDoc.value } : {};
+    const mode = cfg.mode === 'countdown' ? 'countdown' : 'poster';
+    const countdownTitle = typeof cfg.countdownTitle === 'string' ? cfg.countdownTitle : '';
+    const countdownTarget = typeof cfg.countdownTarget === 'string' ? cfg.countdownTarget : '';
+    const countdownBackdropUrl = typeof cfg.countdownBackdropUrl === 'string' ? cfg.countdownBackdropUrl : '';
+    const countdownBackdropFit = cfg.countdownBackdropFit === 'contain' ? 'contain' : 'cover';
+    let liveDetectedAt = typeof cfg.liveDetectedAt === 'string' ? cfg.liveDetectedAt : '';
+    let streamStarted = Boolean(cfg.streamStarted);
+    let streamTitle = typeof cfg.streamTitle === 'string' ? cfg.streamTitle : '';
+
+    if (mode === 'countdown' && countdownTarget) {
+        const targetMs = new Date(countdownTarget).getTime();
+        if (!Number.isNaN(targetMs) && Date.now() >= targetMs) {
+            const override = overrideDoc?.value || 'auto';
+            let dirty = false;
+
+            if (!streamStarted) {
+                const isLive = await resolveBackendTwitchLive(override);
+                if (isLive) {
+                    if (!liveDetectedAt) {
+                        liveDetectedAt = new Date().toISOString();
+                        dirty = true;
+                    }
+                    const detectedMs = new Date(liveDetectedAt).getTime();
+                    if (!Number.isNaN(detectedMs) && Date.now() - detectedMs >= 30000) {
+                        streamStarted = true;
+                        streamTitle = await fetchBackendTwitchTitle(streamTitle);
+                        dirty = true;
+                    }
+                } else if (liveDetectedAt) {
+                    liveDetectedAt = '';
+                    dirty = true;
+                }
+            } else {
+                const latestTitle = await fetchBackendTwitchTitle(streamTitle);
+                if (latestTitle && latestTitle !== streamTitle) {
+                    streamTitle = latestTitle;
+                    dirty = true;
+                }
+            }
+
+            if (dirty) {
+                await Setting.findOneAndUpdate(
+                    { key: 'schedule_config' },
+                    {
+                        value: {
+                            mode,
+                            countdownTitle,
+                            countdownTarget,
+                            countdownBackdropUrl,
+                            countdownBackdropFit,
+                            liveDetectedAt,
+                            streamStarted,
+                            streamTitle
+                        }
+                    },
+                    { upsert: true }
+                );
+            }
+        }
+    }
+
     res.json({
         url: urlDoc?.value || DEFAULT_SCHEDULE_URL,
-        mode: cfg.mode === 'countdown' ? 'countdown' : 'poster',
-        countdownTitle: typeof cfg.countdownTitle === 'string' ? cfg.countdownTitle : '',
-        countdownTarget: typeof cfg.countdownTarget === 'string' ? cfg.countdownTarget : '',
-        countdownBackdropUrl: typeof cfg.countdownBackdropUrl === 'string' ? cfg.countdownBackdropUrl : '',
-        countdownBackdropFit: cfg.countdownBackdropFit === 'contain' ? 'contain' : 'cover'
+        mode,
+        countdownTitle,
+        countdownTarget,
+        countdownBackdropUrl,
+        countdownBackdropFit,
+        liveDetectedAt,
+        streamStarted,
+        streamTitle
     });
 });
 app.post('/api/schedule', auth, async (req, res) => {
     const body = req.body || {};
     if (typeof body.url === 'string') {
-        await Setting.findOneAndUpdate({ key: 'schedule_url' }, { value: body.url }, { upsert: true });
+        const trimmedUrl = body.url.trim();
+        if (trimmedUrl && !isSafeWebUrl(trimmedUrl, { allowRelative: true })) {
+            return res.status(400).json({ error: 'Invalid schedule poster URL' });
+        }
+        await Setting.findOneAndUpdate({ key: 'schedule_url' }, { value: trimmedUrl }, { upsert: true });
     }
 
     const existingDoc = await Setting.findOne({ key: 'schedule_config' });
     const existingCfg = (existingDoc && typeof existingDoc.value === 'object' && existingDoc.value) ? existingDoc.value : {};
 
+    const nextMode = body.mode === 'countdown' ? 'countdown' : (body.mode === 'poster' ? 'poster' : (existingCfg.mode === 'countdown' ? 'countdown' : 'poster'));
+    const nextTarget = typeof body.countdownTarget === 'string' ? body.countdownTarget.trim() : (existingCfg.countdownTarget || '');
+    const rawBackdrop = typeof body.countdownBackdropUrl === 'string' ? body.countdownBackdropUrl.trim() : undefined;
+    if (rawBackdrop && !isSafeWebUrl(rawBackdrop, { allowRelative: true })) {
+        return res.status(400).json({ error: 'Invalid countdown backdrop URL' });
+    }
+    const shouldResetLiveState = Boolean(body.resetLiveState) || nextMode === 'poster' || nextTarget !== (existingCfg.countdownTarget || '');
+
     const nextCfg = {
-        mode: body.mode === 'countdown' ? 'countdown' : (body.mode === 'poster' ? 'poster' : (existingCfg.mode === 'countdown' ? 'countdown' : 'poster')),
-        countdownTitle: typeof body.countdownTitle === 'string' ? body.countdownTitle.trim() : (existingCfg.countdownTitle || ''),
-        countdownTarget: typeof body.countdownTarget === 'string' ? body.countdownTarget.trim() : (existingCfg.countdownTarget || ''),
-        countdownBackdropUrl: typeof body.countdownBackdropUrl === 'string' ? body.countdownBackdropUrl.trim() : (existingCfg.countdownBackdropUrl || ''),
-        countdownBackdropFit: body.countdownBackdropFit === 'contain' ? 'contain' : (body.countdownBackdropFit === 'cover' ? 'cover' : (existingCfg.countdownBackdropFit === 'contain' ? 'contain' : 'cover'))
+        mode: nextMode,
+        countdownTitle: typeof body.countdownTitle === 'string' ? body.countdownTitle.trim().slice(0, 120) : (existingCfg.countdownTitle || ''),
+        countdownTarget: nextTarget,
+        countdownBackdropUrl: rawBackdrop !== undefined ? rawBackdrop : (existingCfg.countdownBackdropUrl || ''),
+        countdownBackdropFit: body.countdownBackdropFit === 'contain' ? 'contain' : (body.countdownBackdropFit === 'cover' ? 'cover' : (existingCfg.countdownBackdropFit === 'contain' ? 'contain' : 'cover')),
+        liveDetectedAt: shouldResetLiveState ? '' : (typeof body.liveDetectedAt === 'string' ? body.liveDetectedAt : (existingCfg.liveDetectedAt || '')),
+        streamStarted: shouldResetLiveState ? false : (typeof body.streamStarted === 'boolean' ? body.streamStarted : Boolean(existingCfg.streamStarted)),
+        streamTitle: shouldResetLiveState ? '' : (typeof body.streamTitle === 'string' ? body.streamTitle : (existingCfg.streamTitle || ''))
+    };
+
+    await Setting.findOneAndUpdate({ key: 'schedule_config' }, { value: nextCfg }, { upsert: true });
+    const urlDoc = await Setting.findOne({ key: 'schedule_url' });
+
+    res.json({
+        success: true,
+        url: urlDoc?.value || DEFAULT_SCHEDULE_URL,
+        ...nextCfg
+    });
+});
+
+app.post('/api/schedule/reset', auth, async (req, res) => {
+    const existingDoc = await Setting.findOne({ key: 'schedule_config' });
+    const existingCfg = (existingDoc && typeof existingDoc.value === 'object' && existingDoc.value) ? existingDoc.value : {};
+    const nextCfg = {
+        mode: 'poster',
+        countdownTitle: existingCfg.countdownTitle || '',
+        countdownTarget: existingCfg.countdownTarget || '',
+        countdownBackdropUrl: existingCfg.countdownBackdropUrl || '',
+        countdownBackdropFit: existingCfg.countdownBackdropFit === 'contain' ? 'contain' : 'cover',
+        liveDetectedAt: '',
+        streamStarted: false,
+        streamTitle: ''
     };
 
     await Setting.findOneAndUpdate({ key: 'schedule_config' }, { value: nextCfg }, { upsert: true });
@@ -3439,7 +3860,11 @@ app.post('/api/schedule', auth, async (req, res) => {
 });
 
 app.post('/api/stream-status', auth, async (req, res) => {
-    await Setting.findOneAndUpdate({ key: 'stream_status_override' }, { value: req.body.override }, { upsert: true });
+    const override = req.body?.override;
+    if (!['auto', 'live', 'offline'].includes(override)) {
+        return res.status(400).json({ error: 'Invalid stream status override' });
+    }
+    await Setting.findOneAndUpdate({ key: 'stream_status_override' }, { value: override }, { upsert: true });
     res.json({ success: true });
 });
 app.get('/api/stream-status', async (req, res) => {
@@ -3447,16 +3872,187 @@ app.get('/api/stream-status', async (req, res) => {
     res.json({ override: s?.value || 'auto' });
 });
 
-app.post('/api/public/upload-card', async (req, res) => {
+// Birthday Wall API
+app.get('/api/birthday', async (req, res) => {
     try {
-        const { image, filename } = req.body;
-        if (!image || !filename) return res.status(400).json({ error: 'Missing image/filename' });
+        const [settingsDoc, msgsDoc] = await Promise.all([
+            Setting.findOne({ key: 'birthday_settings' }),
+            Setting.findOne({ key: 'birthday_messages' })
+        ]);
+        const isSubmissionOpen = settingsDoc ? Boolean(settingsDoc.value?.isSubmissionOpen) : true;
+        const allMsgs = Array.isArray(msgsDoc?.value) ? msgsDoc.value : [];
+        const approvedMessages = allMsgs.filter(m => m.status === 'approved');
+        res.json({
+            isSubmissionOpen,
+            messages: approvedMessages
+        });
+    } catch (e) {
+        res.json({ isSubmissionOpen: true, messages: [] });
+    }
+});
 
-        const base64Data = image.replace(/^data:image\/\w+;base64,/, '');
-        const safeName = filename.replace(/[^a-z0-9_-]/gi, '_') + '.png';
-        const filePath = path.join(CARDS_DIR, safeName);
+app.post('/api/birthday/submit', birthdaySubmitLimiter, async (req, res) => {
+    try {
+        const { author, message } = req.body || {};
+        if (!message || typeof message !== 'string' || !message.trim()) {
+            return res.status(400).json({ error: 'Message cannot be empty' });
+        }
+        const cleanAuthor = (typeof author === 'string' && author.trim()) ? author.trim().slice(0, 40) : 'Anonymous Fan';
+        const cleanMessage = message.trim().slice(0, 500);
 
-        fs.writeFileSync(filePath, base64Data, 'base64');
+        const settingsDoc = await Setting.findOne({ key: 'birthday_settings' });
+        const isSubmissionOpen = settingsDoc ? Boolean(settingsDoc.value?.isSubmissionOpen) : true;
+        if (!isSubmissionOpen) {
+            return res.status(403).json({ error: 'Birthday submissions are currently closed by the moderator.' });
+        }
+
+        const msgsDoc = await Setting.findOne({ key: 'birthday_messages' });
+        const allMsgs = Array.isArray(msgsDoc?.value) ? msgsDoc.value : [];
+
+        const newMsg = {
+            id: 'bday_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
+            author: cleanAuthor,
+            message: cleanMessage,
+            createdAt: new Date().toISOString(),
+            status: 'pending'
+        };
+
+        allMsgs.unshift(newMsg);
+        await Setting.findOneAndUpdate({ key: 'birthday_messages' }, { value: allMsgs }, { upsert: true });
+
+        res.json({ success: true, message: 'Birthday message submitted successfully! It will appear on the wall once approved.' });
+    } catch (e) {
+        res.status(500).json({ error: 'Failed to submit message' });
+    }
+});
+
+app.get('/api/admin/super-bday/messages', auth, async (req, res) => {
+    try {
+        const [settingsDoc, msgsDoc] = await Promise.all([
+            Setting.findOne({ key: 'birthday_settings' }),
+            Setting.findOne({ key: 'birthday_messages' })
+        ]);
+        const isSubmissionOpen = settingsDoc ? Boolean(settingsDoc.value?.isSubmissionOpen) : true;
+        const messages = Array.isArray(msgsDoc?.value) ? msgsDoc.value : [];
+        res.json({ isSubmissionOpen, messages });
+    } catch (e) {
+        res.status(500).json({ error: 'Failed to fetch messages' });
+    }
+});
+
+app.post('/api/admin/super-bday/status', auth, async (req, res) => {
+    try {
+        const { isSubmissionOpen } = req.body || {};
+        await Setting.findOneAndUpdate(
+            { key: 'birthday_settings' },
+            { value: { isSubmissionOpen: Boolean(isSubmissionOpen) } },
+            { upsert: true }
+        );
+        res.json({ success: true, isSubmissionOpen: Boolean(isSubmissionOpen) });
+    } catch (e) {
+        res.status(500).json({ error: 'Failed to update status' });
+    }
+});
+
+app.post('/api/admin/super-bday/moderate', auth, async (req, res) => {
+    try {
+        const { id, status, action } = req.body || {};
+        if (typeof id !== 'string' || !id.trim()) {
+            return res.status(400).json({ error: 'Invalid message ID' });
+        }
+        const msgsDoc = await Setting.findOne({ key: 'birthday_messages' });
+        let allMsgs = Array.isArray(msgsDoc?.value) ? msgsDoc.value : [];
+
+        if (action === 'delete') {
+            allMsgs = allMsgs.filter(m => m.id !== id);
+        } else if (status === 'approved' || status === 'rejected') {
+            allMsgs = allMsgs.map(m => m.id === id ? { ...m, status } : m);
+        } else {
+            return res.status(400).json({ error: 'Invalid moderation action' });
+        }
+
+        await Setting.findOneAndUpdate({ key: 'birthday_messages' }, { value: allMsgs }, { upsert: true });
+        res.json({ success: true, messages: allMsgs });
+    } catch (e) {
+        res.status(500).json({ error: 'Failed to moderate message' });
+    }
+});
+
+const ALLOWED_UPLOAD_TYPES = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+    'video/mp4': '.mp4',
+    'video/webm': '.webm'
+};
+
+const detectUploadMime = (buf) => {
+    if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) {
+        return 'image/png';
+    }
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) {
+        return 'image/jpeg';
+    }
+    // GIF: GIF87a / GIF89a
+    const gifHead = buf.slice(0, 6).toString('ascii');
+    if (gifHead === 'GIF87a' || gifHead === 'GIF89a') {
+        return 'image/gif';
+    }
+    // WEBP: RIFF....WEBP
+    if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') {
+        return 'image/webp';
+    }
+    // MP4: ....ftyp
+    if (buf.slice(4, 8).toString('ascii') === 'ftyp') {
+        return 'video/mp4';
+    }
+    // WEBM / Matroska EBML: 1A 45 DF A3
+    if (buf[0] === 0x1A && buf[1] === 0x45 && buf[2] === 0xDF && buf[3] === 0xA3) {
+        return 'video/webm';
+    }
+    return null;
+};
+
+const resolveSafeCardPath = (safeFileName) => {
+    const resolved = path.resolve(CARDS_DIR, safeFileName);
+    if (!resolved.startsWith(CARDS_DIR + path.sep)) {
+        return null;
+    }
+    return resolved;
+};
+
+app.post('/api/public/upload-card', publicCardUploadLimiter, async (req, res) => {
+    try {
+        const { image, filename } = req.body || {};
+        if (typeof image !== 'string' || typeof filename !== 'string' || !image || !filename.trim()) {
+            return res.status(400).json({ error: 'Missing image/filename' });
+        }
+
+        const base64Match = image.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+        if (!base64Match) {
+            return res.status(400).json({ error: 'Card uploads must be a valid base64 PNG image' });
+        }
+
+        const buffer = Buffer.from(base64Match[1], 'base64');
+        if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
+            return res.status(400).json({ error: 'Card image exceeds 2MB size limit' });
+        }
+        if (detectUploadMime(buffer) !== 'image/png') {
+            return res.status(400).json({ error: 'Invalid PNG image payload' });
+        }
+
+        const sanitizedBase = filename.replace(/[^a-z0-9_-]/gi, '_').slice(0, 64) || 'card';
+        const safeName = `${sanitizedBase}.png`;
+        const filePath = resolveSafeCardPath(safeName);
+        if (!filePath) {
+            return res.status(400).json({ error: 'Invalid target filename' });
+        }
+
+        fs.writeFileSync(filePath, buffer);
         const publicUrl = `${process.env.PUBLIC_URL || (req.protocol + '://' + req.get('host'))}/cards/${safeName}`;
         res.json({ success: true, url: publicUrl });
     } catch (e) {
@@ -3465,34 +4061,49 @@ app.post('/api/public/upload-card', async (req, res) => {
     }
 });
 
-app.post('/api/upload', upload.single('file'), async (req, res) => {
+app.post('/api/upload', auth, uploadRateLimiter, upload.single('file'), async (req, res) => {
     try {
         let buffer;
-        let fileName;
-        let mimeType = 'image/png';
+        let baseName = 'upload';
+        let claimedMime = '';
 
         if (req.file) {
             buffer = req.file.buffer;
-            mimeType = req.file.mimetype;
+            claimedMime = String(req.file.mimetype || '').toLowerCase();
             const originalName = req.file.originalname || 'upload.png';
-            const ext = path.extname(originalName) || '.png';
-            const baseName = path.basename(originalName, ext).replace(/[^a-z0-9_-]/gi, '_');
-            fileName = `${baseName}_${Date.now()}${ext}`;
-        } else if (req.body && req.body.image) {
-            const { image } = req.body;
-            const mimeMatch = image.match(/^data:([^;]+);base64,/);
-            if (mimeMatch) mimeType = mimeMatch[1];
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, '');
-            buffer = Buffer.from(base64Data, 'base64');
-            fileName = `upload_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.png`;
+            const ext = path.extname(originalName);
+            baseName = path.basename(originalName, ext).replace(/[^a-z0-9_-]/gi, '_').slice(0, 60) || 'upload';
+        } else if (req.body && typeof req.body.image === 'string') {
+            const mimeMatch = req.body.image.match(/^data:([a-z0-9/+.-]+);base64,([A-Za-z0-9+/=]+)$/i);
+            if (!mimeMatch) {
+                return res.status(400).json({ error: 'Invalid base64 media payload' });
+            }
+            claimedMime = mimeMatch[1].toLowerCase();
+            buffer = Buffer.from(mimeMatch[2], 'base64');
+            baseName = `upload_${crypto.randomBytes(4).toString('hex')}`;
         } else {
             return res.status(400).json({ error: 'No file or image data provided' });
         }
 
+        if (!buffer || buffer.length === 0 || buffer.length > 50 * 1024 * 1024) {
+            return res.status(400).json({ error: 'Invalid or oversized file (max 50MB)' });
+        }
+
+        const detectedMime = detectUploadMime(buffer);
+        if (!detectedMime || !ALLOWED_UPLOAD_TYPES[detectedMime]) {
+            return res.status(400).json({ error: 'Unsupported media file. Only PNG, JPG, GIF, WEBP, MP4, and WEBM files are allowed.' });
+        }
+        if (claimedMime && claimedMime !== detectedMime && !(claimedMime === 'image/jpg' && detectedMime === 'image/jpeg')) {
+            return res.status(400).json({ error: 'File contents do not match declared media type.' });
+        }
+
+        const safeExt = ALLOWED_UPLOAD_TYPES[detectedMime];
+        const fileName = `${baseName}_${Date.now()}${safeExt}`;
+
         if (supabase) {
             const { error } = await supabase.storage
                 .from(SUPABASE_BUCKET)
-                .upload(fileName, buffer, { contentType: mimeType, upsert: true });
+                .upload(fileName, buffer, { contentType: detectedMime, upsert: true });
 
             if (!error) {
                 const { data: { publicUrl } } = supabase.storage.from(SUPABASE_BUCKET).getPublicUrl(fileName);
@@ -3501,11 +4112,11 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
             console.error('Supabase Storage Error:', error);
         }
 
-        if (CLOUDINARY_CLOUD_NAME) {
+        if (CLOUDINARY_CLOUD_NAME && !detectedMime.startsWith('video/')) {
             try {
                 const ts = Math.round(Date.now() / 1000);
                 const sig = crypto.createHash('sha1').update(`timestamp=${ts}${CLOUDINARY_API_SECRET}`).digest('hex');
-                const base64Image = `data:${mimeType};base64,${buffer.toString('base64')}`;
+                const base64Image = `data:${detectedMime};base64,${buffer.toString('base64')}`;
 
                 const f = new FormData();
                 f.append('file', base64Image);
@@ -3521,13 +4132,16 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
         }
 
         const safeName = fileName.replace(/[^a-z0-9_.-]/gi, '_');
-        const filePath = path.join(CARDS_DIR, safeName);
+        const filePath = resolveSafeCardPath(safeName);
+        if (!filePath) {
+            return res.status(400).json({ error: 'Invalid upload destination path' });
+        }
         fs.writeFileSync(filePath, buffer);
         const publicUrl = `${process.env.PUBLIC_URL || (req.protocol + '://' + req.get('host'))}/cards/${safeName}`;
         return res.json({ success: true, url: publicUrl, data: { url: publicUrl } });
     } catch (e) {
         console.error('Critical Upload Route Error:', e);
-        res.status(500).json({ error: 'Upload failed: ' + e.message });
+        res.status(500).json({ error: 'Upload failed' });
     }
 });
 
